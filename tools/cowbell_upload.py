@@ -5,6 +5,7 @@ firmware updates of COWBELL.
 
   cowbell_upload.py [BANK] [--port NAME]      upload (asks nothing; ~1 minute for 230 KB)
   cowbell_upload.py --info [--port NAME]      what the FM-1 has
+  cowbell_upload.py --clock [--port NAME]     the MIDI clock and notes reaching the FM-1, measured for 10 s
   cowbell_upload.py [BANK] --emu-script FILE  the same messages as an fm1-emu FM1_USB_SEND script (testing)
 
 Needs mido and python-rtmidi. Close other programs that use the FM-1's MIDI port first (Windows lets only
@@ -90,11 +91,39 @@ class Link:
         return None, []
 
 
+def clock_report(link, secs=10.0):
+    names = ("MIDI jack", "USB", "Bluetooth")
+    t0, (s0, a) = time.monotonic(), link.ask(msg(0x05), 0x05)
+    if s0 != 0 or len(a) < 7:
+        sys.exit("this COWBELL firmware has no CLOCK report: install a newer one")
+    time.sleep(secs)
+    t1, (_, b) = time.monotonic(), link.ask(msg(0x05), 0x05)
+    if len(b) < 7:
+        sys.exit("the FM-1 stopped answering")
+    d = [(y - x) & 0xFFFFFFFF for x, y in zip(a, b)]
+    print(f"computer {t1 - t0:.3f} s, FM-1 {d[0] / 1000:.3f} s, raw timer {d[1] / max(d[0], 1) / 1000:.3f} MHz")
+    for name, n in zip(names, d[2:5]):
+        print(f"  {name}: {n} clocks = {n / 24 * 60 / (t1 - t0):.1f} bpm")
+    print(f"  following: {names[b[5]] if b[5] < 3 else 'none'}")
+    if b[6]:
+        print(f"  last note: channel {(b[6] & 15) + 1}, from {names[b[6] >> 8 & 3]}")
+    if len(b) > 7:
+        states = ("off", "idle", "waiting for a connection", "scanning", "connecting", "discovering", "connected",
+                  "connected, MIDI ready", "disconnecting")
+        st = b[7] >> 16 & 255
+        print(f"  Bluetooth: {'on' if b[7] & 3 else 'off'}; MIDI {states[st] if st < len(states) else st}; "
+              f"audio {'connected' if b[7] >> 8 & 255 else 'not connected'}")
+    if len(b) > 8:
+        print(f"  audio block: {b[8]} timer ticks = {b[8] * 44118 / 128 / 1e6:.3f} MHz timer"
+              if b[8] else "  audio block: not measured yet (no sound running): MIDI notes are not timed")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("bank", nargs="?", default=os.path.join(ROOT, "out", "bank.bin"))
     ap.add_argument("--port", help="part of the FM-1's MIDI port name (default: FM-1 or USB-Midi)")
     ap.add_argument("--info", action="store_true", help="only ask what the FM-1 has")
+    ap.add_argument("--clock", action="store_true", help="measure the MIDI clock reaching the FM-1 for 10 s")
     ap.add_argument("--emu-script", metavar="FILE", help="write an FM1_USB_SEND script instead of sending")
     ap.add_argument("--start", type=int, default=3000, help="--emu-script: the first message's time, ms")
     ap.add_argument("--gap", type=int, default=12, help="--emu-script: ms between messages")
@@ -120,7 +149,9 @@ def main():
     if st is None:
         sys.exit(f"{link.name} did not answer: is the FM-1 running the COWBELL firmware?")
     print(f"{link.name}: COWBELL firmware v{v[2]}, {v[0]} samples, room for {v[1]} bytes")
-    if a.info:
+    if a.clock:
+        clock_report(link)
+    if a.info or a.clock:
         return
     bank = open(a.bank, "rb").read()
     if len(bank) > v[1]:

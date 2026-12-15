@@ -17,6 +17,15 @@
 #include "fm1.h"
 #define CB_AUDIO FM1_AUDIO_CODE
 #define CB_AUDIO_DATA FM1_AUDIO_DATA
+/* Bluetooth on / off (cowbell_host.c), from the main loop; fm1-dock has its own menu for it */
+#define CB_BLUETOOTH 1
+void cb_bluetooth(unsigned on);
+/* MIDI notes past the main loop (cowbell_host.c; fm1-dock has no such path): the host's MIDI task hands each
+ * note on to cb_midi_fast() with the frame it is to start at, on cb_frame's count: the host's audio frames, as
+ * at the start of the render() call under way */
+#define CB_MIDI_FAST 1
+extern volatile uint32_t cb_frame;
+int cb_midi_fast(uint32_t st, uint32_t d1, uint32_t d2, uint32_t due);
 #include <stdint.h>
 
 #define HB_ABI 2u                               /* 2: flags, midi(), blit(), text_w(), key events */

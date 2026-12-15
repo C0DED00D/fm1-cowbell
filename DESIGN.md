@@ -32,8 +32,10 @@ The FM-1's layout lines up with the volca's:
  PRESETS   encoder (left)          ->   PRESCRIPTION   which sample the part plays
  ALGORITHM encoder (left)          ->   MORE           ratchet (drawn big in the middle of the screen)
  KNOB1                             ->   TEMPO          40..300 BPM, on the red 7-segment readout
+                                        (FUNC + KNOB1: the MIDI channel, ALL / 1..16)
  KNOB2                             ->   SWING          50..75 %
- KNOB3                             ->   REVERB MIX
+                                        (FUNC + KNOB2: follow MIDI Start / Stop, ON / OFF)
+ KNOB3                             ->   REVERB MIX     (FUNC + KNOB3: Bluetooth ON / OFF, FM-1 firmware)
  KNOB4                             ->   DECAY          the part's length (the volca's VOLUME is MASTER)
  MASTER pot                        ->   VOLUME         (the host's)
 
@@ -78,8 +80,14 @@ volca's motion sequence: no jumps when a pattern or memory changes.
   on, played notes go into the steps as pitch locks. **SEQ** switches to step mode for editing steps.
 - **PRESCRIPTION** steps through the sample bank: the part plays the new sample at once.
 - **Memories**: 10 patterns (the volca's M1..M10), PRESETS+FUNC or SAVE to pick, FUNC+SAVE to write.
-- **MIDI**: notes in play the parts (36..43 = parts 1..8; on channel 10 by default) and, in play mode, the
-  selected part chromatically. Clock out (F8) while playing so another box can follow.
+- **MIDI**: one channel (1 by default; ALL takes every channel). Its notes play the selected part
+  chromatically, as the keys do (C4 = the part's own pitch), with their velocity; other channels are ignored.
+  **FUNC + TEMPO** (GLO + KNOB1) sets the channel: the readout shows `C 10` or `ALL`. **FUNC + SWING**
+  (GLO + KNOB2) sets whether MIDI Start / Stop / Continue start and stop the sequencer: right `ON` (the
+  default), left `OFF` (only PLAY does; the tempo is still followed). While FUNC is held the header shows both,
+  `MIDI CH 10 START OFF`. On the FM-1 firmware **FUNC + REVERB** (GLO + KNOB3) turns Bluetooth (MIDI and audio)
+  on or off, shown under the big knob while FUNC is held. All are saved as FUNC is let go, playing or not, in the host's settings record (the
+  FM-1 firmware: `fw/app/settings_log.h`), and survive power-offs. Clock out (F8) while playing.
 
 ## Sync
 
@@ -89,7 +97,18 @@ volca's motion sequence: no jumps when a pattern or memory changes.
   clock: it estimates the tempo from the last 24 intervals and nudges its own step phase towards the incoming
   one, so main-loop jitter (a screen draw can delay a message by several ms) does not reach the groove.
   FA starts at step 1 on the next tick, FC stops, FB continues; SYNC = AUTO follows when clock arrives.
-- **Clock in on the DIN jack**: the host throws realtime bytes away there (dock.c:1100). Letting them through is
+- **One clock at a time** (the FM-1 firmware, `fw/app/clock_source.h`): USB, the MIDI jack and Bluetooth are all
+  heard, so the same clock on two of them would count twice. The first to send a running clock (two clocks
+  under 250 ms apart) is followed until it has been quiet for 2 s. A lone clock or start / stop chooses nobody:
+  a Bluetooth MIDI peer the FM-1 had picked up on its own sent a stray clock every ~1.4 s, which used to take the
+  source from the MIDI jack and keep it (the tempo showed the pattern's) and, before there was one source, added
+  ~70 bpm to the jack's (170 read as 243).
+- **MIDI notes in, on time** (the FM-1 firmware): note ons on the channel do not wait for the main loop, whose
+  turn comes late by a varying amount (the screen's drawing): the host's MIDI task hands them to `cb_midi_fast()`
+  with the frame they start at, as far into the next audio block as they came into this one. TIMER4 (24 MHz,
+  read from its register) times the arrival and the blocks, its rate measured over 256 blocks. Every note is
+  one block (2.9 ms) late, the same for all, to the 16-frame chunk. Without a measure yet, at the next block.
+- **Clock in on the DIN jack** (fm1-dock only; the FM-1 firmware takes it): the host throws realtime bytes away there (dock.c:1100). Letting them through is
   a one-line change in fm1-dock; that needs a pull request to fm1-dock or our own fork of the host.
 
 ## The sound engine

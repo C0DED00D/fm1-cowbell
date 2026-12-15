@@ -13,7 +13,37 @@
 #include <sys/wait.h>
 #include <stdint.h>
 
+#define CB_BLUETOOTH 1
+static int bt = -1;                             /* what the module asked of the host */
+static void cb_bluetooth(unsigned on) { bt = (int)on; }
+#define CB_MIDI_FAST 1
+static volatile uint32_t cb_frame;              /* the host's frame count, at each render() (= T here) */
+static int cb_midi_fast(uint32_t st, uint32_t d1, uint32_t d2, uint32_t due);
 #include "../cowbell/cowbell.c"
+#include "../fw/app/clock_source.h"
+
+/* ---- a fake flash for fw/'s settings log: a write only clears bits, as the chip's */
+static uint8_t fl[0x8000];
+static int fl_erases, fl_cut = -1;              /* fl_cut >= 0: the power goes after that many bytes of a write */
+static int fl_read(uint32_t at, void *p, uint32_t n) { memcpy(p, fl + at, n); return 0; }
+static int fl_write(uint32_t at, const void *p, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0; i < n && (fl_cut < 0 || i < (uint32_t)fl_cut); i++) fl[at + i] &= ((const uint8_t *)p)[i];
+    return 0;
+}
+static int fl_erase(uint32_t at) { memset(fl + at, 0xFF, 0x1000); fl_erases++; return 0; }
+static uint32_t crc32_upd(uint32_t crc, const uint8_t *p, uint32_t n)
+{
+    uint32_t k;
+    crc = ~crc;
+    while (n--) { crc ^= *p++; for (k = 0; k < 8u; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u))); }
+    return ~crc;
+}
+#include "../fw/app/settings_log.h"
+static int n_set;
+static int h_load(void *p, uint32_t n) { return settings_load(p, n); }
+static void h_save(const void *p, uint32_t n) { settings_save(p, n); n_set++; }
 
 /* ---- a fake bank: two long, silent samples (the timing is what is tested, not the sound) */
 static const uint8_t ZB[100000];
@@ -47,9 +77,10 @@ static void h_midi_send(uint32_t st, uint32_t d1, uint32_t d2)
     if (n_mout < MAXOUT) { mout_t[n_mout] = T; mout_st[n_mout] = (uint8_t)st; n_mout++; }
 }
 static uint8_t bank[sizeof(store_t)];
+static uint32_t bank_n;                         /* as the hosts: a load gives back only a record of the size saved */
 static int bank_has, n_saves;
-static int h_bank_load(void *p, uint32_t n) { if (!bank_has || n != sizeof bank) return -1; memcpy(p, bank, n); return 0; }
-static int h_bank_save(const void *p, uint32_t n) { if (n != sizeof bank) return -1; memcpy(bank, p, n); bank_has = 1; n_saves++; return 0; }
+static int h_bank_load(void *p, uint32_t n) { if (!bank_has || n != bank_n) return -1; memcpy(p, bank, n); return 0; }
+static int h_bank_save(const void *p, uint32_t n) { if (n > sizeof bank) return -1; memcpy(bank, p, n); bank_n = n; bank_has = 1; n_saves++; return 0; }
 
 static hb_host_t HOST;
 
@@ -89,6 +120,7 @@ static void chunk(void)
     if (T % 256u == 0) draw(0);                 /* the main loop, about once a block */
     q = hq_w - hq_r;                            /* render() takes the queued (live) hits first */
     memset(out, 0, sizeof out);
+    cb_frame = (uint32_t)T;
     render(out, CH);
     live = 0;
     for (a = ages_seen + 1u; a <= ages; a++) {
@@ -244,6 +276,8 @@ static void setup(void)
     HOST.ms = h_ms; HOST.ticks = h_ticks; HOST.log = h_log; HOST.log_u32 = h_log_u32;
     HOST.fill = h_fill; HOST.cv_begin = h_cv_begin; HOST.cv_text = h_cv_text; HOST.cv_blit = h_cv_blit;
     HOST.led = h_led; HOST.midi_send = h_midi_send; HOST.blit = h_blit; HOST.text_w = h_text_w;
+    memset(fl, 0xFF, sizeof fl);
+    HOST.load = h_load; HOST.save = h_save;
     HOST.bank_load = h_bank_load; HOST.bank_save = h_bank_save;
     HL = calloc(MAXH, sizeof *HL); EXP = calloc(MAXH, sizeof *EXP); GOT = calloc(MAXH, sizeof *GOT); XP = calloc(MAXH, sizeof *XP);
     T = 4608;                                   /* ~100 ms after power-on, on a main-loop tick */
@@ -787,6 +821,225 @@ static void t_long_run(void)
     printf("    %d hits in 5 minutes, %d expected, the last bar line at frame %llu\n", NH, ne, (unsigned long long)(T - T0));
 }
 
+static void t_midi_channel(void)
+{
+    uint64_t t0;
+    uint32_t i;
+    int n, ok;
+    clear_all(P);
+    sel = 2;
+    CHECK(cfg.midi_ch == 1 && !cfg.no_start, "channel 1 by default (%d)", cfg.midi_ch);
+    /* notes on the channel play the selected part chromatically, others are ignored, the drum map is gone */
+    t0 = T;
+    midi(0x90u, 60, 100); adv(64);                      /* ch 1, C4: the part's own pitch */
+    midi(0x90u, 67, 100); adv(64);                      /* G4: +7 */
+    midi(0x99u, 36, 100); adv(64);                      /* ch 10, the old drum note: nothing now */
+    midi(0x91u, 60, 100); adv(64);                      /* ch 2: nothing */
+    midi(0x80u, 60, 0); adv(64);                        /* note off: nothing */
+    n = count_hits(t0, T, -1, -1);
+    CHECK(n == 2, "two notes on channel 1 play, the rest do not (%d hits)", n);
+    ok = 1;
+    for (i = 0; i < (uint32_t)NH; i++)
+        if (HL[i].t >= t0 && (HL[i].part != 2)) ok = 0;
+    CHECK(ok, "they play the selected part only");
+    for (n = 0, i = 0; i < (uint32_t)NH; i++) if (HL[i].t >= t0) { if ((n == 0 && HL[i].semis != 0) || (n == 1 && HL[i].semis != 7)) ok = 0; n++; }
+    CHECK(ok, "chromatically: C4 = 0, G4 = +7");
+    /* FUNC + TEMPO sets it: 1..16 and ALL (0), clamped; the tempo stays */
+    { uint16_t bpm = P->bpm;
+    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0);
+    enc(HB_ENC_KNOB1, 9);
+    CHECK(cfg.midi_ch == 10, "FUNC + TEMPO +9: channel 10 (%d)", cfg.midi_ch);
+    CHECK(strncmp(disp, "C 10", 4) == 0, "the readout shows C 10 ('%s')", disp);
+    draw(0);
+    CHECK(strstr(drawn.head, "MIDI CH 10") != 0, "FUNC held: the header shows the channel ('%s')", drawn.head);
+    enc(HB_ENC_KNOB1, 50);
+    CHECK(cfg.midi_ch == 16, "at most 16 (%d)", cfg.midi_ch);
+    enc(HB_ENC_KNOB1, -50);
+    CHECK(cfg.midi_ch == 0, "at least ALL (%d)", cfg.midi_ch);
+    CHECK(strncmp(disp, "ALL", 3) == 0, "the readout shows ALL ('%s')", disp);
+    ui(HB_EV_BTN_UP | HB_BTN_GLO, 0);
+    CHECK(P->bpm == bpm, "the tempo did not move (%d)", P->bpm); }
+    t0 = T;
+    midi(0x90u, 60, 100); adv(64); midi(0x9Fu, 60, 100); adv(64); midi(0x99u, 60, 100); adv(64);
+    CHECK(count_hits(t0, T, -1, -1) == 3, "ALL: every channel plays (%d)", count_hits(t0, T, -1, -1));
+    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0); enc(HB_ENC_KNOB1, 10); ui(HB_EV_BTN_UP | HB_BTN_GLO, 0);
+    t0 = T;
+    midi(0x90u, 60, 100); adv(64); midi(0x99u, 60, 100); adv(64);
+    CHECK(count_hits(t0, T, -1, -1) == 1, "channel 10: only it plays (%d)", count_hits(t0, T, -1, -1));
+    /* the clock has no channel: it still runs the sequencer */
+    midi(0xFAu, 0, 0); adv(64);
+    CHECK(playing, "FA starts it on any channel setting");
+    midi(0xFCu, 0, 0); adv(64);
+    /* the MIDI settings are saved as FUNC is let go, also while playing, and come back after a power-off */
+    btn(HB_BTN_PLAY); adv(512);
+    n_saves = n_set = 0;
+    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0);
+    enc(HB_ENC_KNOB1, -3); enc(HB_ENC_KNOB2, -1);
+    CHECK(n_set == 0, "not at every click");
+    draw(0);
+    CHECK(strcmp(drawn.head, "MIDI CH 7 START OFF") == 0, "the header shows both ('%s')", drawn.head);
+    ui(HB_EV_BTN_UP | HB_BTN_GLO, 0);
+    CHECK(playing && n_set == 1 && n_saves == 0, "saved while playing, without the patterns (%d, %d)", n_set, n_saves);
+    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0); ui(HB_EV_BTN_UP | HB_BTN_GLO, 0);
+    CHECK(n_set == 1, "FUNC alone saves nothing");
+    playing = 0;
+    cfg.midi_ch = 3; cfg.no_start = 0;
+    init(&HOST);
+    CHECK(cfg.midi_ch == 7 && cfg.no_start == 1, "after a power-off: channel 7, start off (%d, %d)", cfg.midi_ch, cfg.no_start);
+    /* a power cut in the middle of a save: the one before it is used, and the next save works */
+    { cfg_t c = cfg; c.midi_ch = 12; fl_cut = 9; settings_save(&c, sizeof c); fl_cut = -1;
+      init(&HOST); CHECK(cfg.midi_ch == 7, "a cut save: the one before (%d)", cfg.midi_ch);
+      settings_save(&c, sizeof c); init(&HOST); CHECK(cfg.midi_ch == 12, "then saving works (%d)", cfg.midi_ch); }
+    /* a thousand saves: the log wraps, the last one always loads */
+    { cfg_t c = cfg; int ok2 = 1; fl_erases = 0;
+      for (i = 0; i < 1000; i++) { c.midi_ch = (uint8_t)(i % 17); settings_save(&c, sizeof c); init(&HOST); if (cfg.midi_ch != i % 17) ok2 = 0; }
+      CHECK(ok2 && fl_erases >= 3 && fl_erases <= 4, "1000 saves, %d erases", fl_erases); }
+    /* a sector full of something else: erased at the first save */
+    memset(fl + SET_AT, 0x5A, SET_SIZE);
+    { cfg_t c = cfg; c.midi_ch = 5; settings_save(&c, sizeof c); init(&HOST); CHECK(cfg.midi_ch == 5, "over old data (%d)", cfg.midi_ch); }
+    /* never saved: the channel a version 2 store has (the build before this), or 1 with a version 1 store */
+    memset(fl, 0xFF, sizeof fl);
+    S.mem[4].bpm = 77; S.version = 2; S.midi_ch = 2;
+    h_bank_save(&S, sizeof S);
+    init(&HOST);
+    CHECK(cfg.midi_ch == 2 && cfg.no_start == 0 && S.mem[4].bpm == 77, "the build before: its channel and patterns (%d)", cfg.midi_ch);
+    S.version = 1;
+    h_bank_save(&S, STORE_V1_SIZE);
+    memset(&S, 0, sizeof S);
+    init(&HOST);
+    CHECK(S.mem[4].bpm == 77 && cfg.midi_ch == 1, "V04: its patterns, channel 1 (%d)", cfg.midi_ch);
+}
+
+/* Bluetooth's setting (FUNC + REVERB): asked of the host at once, saved, asked again at power-on */
+static void t_bluetooth(void)
+{
+    uint8_t rev = P->rev;
+    cfg_t old = {1, 9, 1, 0};
+    CHECK(bt == 1 && !cfg.bt_off, "on by default (%d)", bt);
+    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0); enc(HB_ENC_KNOB3, -1); draw(0);
+    CHECK(bt == 0 && strcmp(drawn.label, "BLUETOOTH OFF") == 0, "left: OFF (%d, '%s')", bt, drawn.label);
+    ui(HB_EV_BTN_UP | HB_BTN_GLO, 0); draw(0);
+    CHECK(strcmp(drawn.label, "MORE") == 0 && P->rev == rev, "FUNC let go: MORE again, the reverb as it was");
+    bt = -1; init(&HOST);
+    CHECK(bt == 0 && cfg.bt_off == 1, "off after a power-off (%d)", bt);
+    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0); enc(HB_ENC_KNOB3, 1); ui(HB_EV_BTN_UP | HB_BTN_GLO, 0);
+    CHECK(bt == 1, "right: ON");
+    settings_save(&old, sizeof old); init(&HOST);       /* the build before wrote 0 here */
+    CHECK(bt == 1 && cfg.midi_ch == 9 && cfg.no_start == 1, "the build before's settings load, Bluetooth on");
+}
+
+/* MIDI Start / Stop / Continue ignored (FUNC + SWING): only PLAY starts and stops; the tempo is still followed */
+static void t_start_off(void)
+{
+    int i;
+    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0); enc(HB_ENC_KNOB2, -2); ui(HB_EV_BTN_UP | HB_BTN_GLO, 0);
+    CHECK(cfg.no_start == 1 && P->swing == 50, "FUNC + SWING left: OFF, the swing stays");
+    midi(0xFAu, 0, 0); adv(512);
+    CHECK(!playing, "Start without a clock: ignored");
+    clk_period = 44100.0 * 60 / 110 / 24; clk_next = (double)T;
+    adv(44100);
+    fa_before_clock = n_clk; adv(44100 * 2);
+    CHECK(!playing && !want_play, "Start with a clock: ignored");
+    CHECK(ext_bpm10 >= 1090 && ext_bpm10 <= 1110, "the tempo is followed: 110 (%u / 10)", ext_bpm10);
+    midi(0xFBu, 0, 0); adv(512);
+    CHECK(!playing, "Continue: ignored");
+    midi(0xFCu, 0, 0); adv(5000);                       /* the master stops; its clock goes on */
+    btn(HB_BTN_PLAY);
+    { int ok = 1, last = 0;
+      for (i = 0; i < 44100 * 3 / 16; i++) { chunk(); if (cur_step != last) { if (cur_step != (last + 1) % 16) ok = 0; last = cur_step; } }
+      CHECK(playing && ok, "PLAY starts it at step 1, no jump"); }
+    midi(0xFCu, 0, 0); adv(512);
+    CHECK(playing, "Stop: ignored");
+    btn(HB_BTN_PLAY); adv(512);
+    CHECK(!playing, "PLAY stops it");
+    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0); enc(HB_ENC_KNOB2, 1); ui(HB_EV_BTN_UP | HB_BTN_GLO, 0);
+    midi(0xFAu, 0, 0); adv(4096);
+    CHECK(playing, "back ON: Start starts it");
+    midi(0xFCu, 0, 0); adv(512);
+    CHECK(!playing, "and Stop stops it");
+}
+
+/* the same 125 bpm clock on two inputs at once (USB and the MIDI jack): read as 125, not 250 (fw/'s host) */
+static void t_clock_sources(void)
+{
+    clock_src_t c = {0, CLOCK_NONE, {0, 0, 0}};
+    int i;
+    for (i = 0; i < 24 * 8; i++) {                      /* 880 frames a clock: 125.3 bpm; the jack 3 ms behind */
+        if (clock_accept(&c, 1, 0xF8u, h_ms())) midi(0xF8u, 0, 0);
+        adv(128);
+        if (clock_accept(&c, 0, 0xF8u, h_ms())) midi(0xF8u, 0, 0);
+        adv(752);
+    }
+    CHECK(ext_bpm10 >= 1240 && ext_bpm10 <= 1260, "two copies of a 125 bpm clock: 125 (%u / 10)", ext_bpm10);
+    CHECK(!clock_accept(&c, 0, 0xFAu, h_ms()) && !clock_accept(&c, 0, 0xFCu, h_ms()), "the other input's start and stop: ignored");
+    CHECK(clock_accept(&c, 0, 0x91u, h_ms()), "its notes: not");
+    adv_ms(CLOCK_QUIET + 100u);
+    clock_accept(&c, 0, 0xF8u, h_ms()); adv_ms(15);
+    CHECK(clock_accept(&c, 0, 0xF8u, h_ms()) && !clock_accept(&c, 1, 0xF8u, h_ms()), "the first one quiet for 2 s: the other is followed");
+    /* Bluetooth, as seen on the FM-1: a stray clock every 1.4 s, and starts / stops. It must not take the jack's */
+    { clock_src_t z; memset(&z, 0, sizeof z); z.src = CLOCK_NONE; c = z; }
+    adv_ms(1000);
+    CHECK(clock_accept(&c, 2, 0xFAu, h_ms()) && c.src == CLOCK_NONE, "a start with no clock followed: passed, follows nobody");
+    CHECK(clock_accept(&c, 2, 0xF8u, h_ms()) && c.src == CLOCK_NONE, "a stray clock: passed, follows nobody");
+    adv_ms(1400);
+    CHECK(clock_accept(&c, 2, 0xF8u, h_ms()) && c.src == CLOCK_NONE, "another 1.4 s later: still nobody");
+    adv_ms(5);
+    for (i = 0; i < 24 * 12; i++) {                     /* the jack: 170 bpm (14.7 ms a clock) for 12 beats */
+        uint32_t m = h_ms();
+        clock_accept(&c, 0, 0xF8u, m);
+        if (i % 95 == 50) CHECK(!clock_accept(&c, 2, 0xF8u, m) && !clock_accept(&c, 2, 0xFCu, m), "Bluetooth's stray clock / stop: ignored");
+        adv(649);
+    }
+    CHECK(c.src == 0, "the jack's running clock is followed (%u)", c.src);
+    /* the other way round: Bluetooth followed with strays only (the old lock) lets go within 2 s */
+    c.src = 2; c.seen = h_ms();
+    for (i = 0; i < 3; i++) { clock_accept(&c, 2, 0xF8u, h_ms()); adv_ms(1400); }
+    CHECK(c.src == 2 || c.src == CLOCK_NONE, "(%u)", c.src);
+    clock_accept(&c, 0, 0xF8u, h_ms()); adv_ms(15);
+    CHECK(clock_accept(&c, 0, 0xF8u, h_ms()) && c.src == 0, "Bluetooth's strays let go: the jack's clock is followed (%u)", c.src);
+}
+
+/* MIDI notes past the main loop (cb_midi_fast, from the host's MIDI task): each starts at the frame the host
+ * gives (arrival + one block), to the chunk, however busy the main loop. Eighth notes at 170 bpm, arriving at
+ * any frame, as from a sequencer */
+static uint64_t dn16(uint64_t x) { return x / 16u * 16u; }
+static void t_midi_fast(void)
+{
+    uint64_t arr = T + 1003u, t;
+    uint32_t k, ok = 1, gap = 44100u * 30u / 170u;                   /* an 8th: 7782 frames */
+    int n0, j;
+    clear_all(P);
+    sel = 3;
+    for (k = 0; k < 64u; k++, arr += gap) {
+        adv_to(dn16(arr));                                          /* the MIDI task, as the note comes in */
+        n0 = NH;
+        CHECK(cb_midi_fast(0x90u, 60, 100, (uint32_t)(arr + 128u)) == 1, "a note on, on our channel: taken");
+        adv_to(arr + 300u);
+        for (t = 0, j = n0; j < NH; j++) if (HL[j].part == 3) t = HL[j].t;
+        if (NH != n0 + 1 || t != dn16(arr + 128u)) {
+            if (ok) note_("note %u: arrived %llu, played %llu, want %llu (%d hits)", k, (unsigned long long)arr,
+                          (unsigned long long)t, (unsigned long long)dn16(arr + 128u), NH - n0);
+            ok = 0;
+        }
+    }
+    CHECK(ok, "each note starts at its frame, to the chunk (one block after it came in): no jitter");
+    /* only note ons on our channel; the rest go to midi() as before */
+    CHECK(cb_midi_fast(0x91u, 60, 100, (uint32_t)T) == 0, "another channel: not taken");
+    CHECK(cb_midi_fast(0x90u, 60, 0, (uint32_t)T) == 0, "velocity 0 (a note off): not taken");
+    CHECK(cb_midi_fast(0x80u, 60, 64, (uint32_t)T) == 0, "a note off: not taken");
+    CHECK(cb_midi_fast(0xB0u, 123, 0, (uint32_t)T) == 0, "a controller: not taken");
+    /* late (the host's due already passed): at once; very late (the sound was stopped): dropped */
+    n0 = NH; t = T;
+    cb_midi_fast(0x90u, 62, 100, (uint32_t)(T - 500u)); adv(32);
+    CHECK(NH == n0 + 1 && HL[n0].t == t && HL[n0].semis == 2, "a note due 500 frames ago plays at once");
+    n0 = NH;
+    cb_midi_fast(0x90u, 60, 100, (uint32_t)(T - 5000u)); adv(32);
+    CHECK(NH == n0, "a note due 5000 frames ago is dropped (%d hits)", NH - n0);
+    /* a full ring: the host falls back to midi() */
+    for (k = 0; k < FQ; k++) cb_midi_fast(0x90u, 60, 100, (uint32_t)(T + 100000u));
+    CHECK(cb_midi_fast(0x90u, 60, 100, (uint32_t)T) == 0, "the ring full: not taken");
+}
+
 /* ================================================================ */
 
 typedef struct { const char *name; void (*fn)(void); } test_t;
@@ -795,7 +1048,9 @@ static const test_t TESTS[] = {
     {"mute_solo", t_mute_solo}, {"step_entry", t_step_entry}, {"clear", t_clear}, {"rec_live", t_rec_live},
     {"rec_skip_leak", t_rec_skip_leak}, {"stop_continue", t_stop_continue}, {"memories", t_memories},
     {"clock_out", t_clock_out}, {"ext_clock", t_ext_clock}, {"hold_and_roll", t_hold_and_roll},
-    {"tempo_change", t_tempo_change}, {"long_run", t_long_run},
+    {"tempo_change", t_tempo_change}, {"long_run", t_long_run}, {"midi_channel", t_midi_channel},
+    {"clock_sources", t_clock_sources}, {"start_off", t_start_off}, {"bluetooth", t_bluetooth},
+    {"midi_fast", t_midi_fast},
 };
 
 int main(int argc, char **argv)

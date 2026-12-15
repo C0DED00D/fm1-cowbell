@@ -9,6 +9,7 @@
  *
  * The user partition of the flash (fm1_flash_*: 536,576 bytes):
  *   0x0000  the pattern store, slot A (2 sectors)      0x2000  slot B: saves alternate, the newer valid one loads
+ *   0x4000  the MIDI settings (settings_log.h)
  *   0x5000  the sample bank (tools/make_samples.py writes it, tools/cowbell_upload.py or the web uploader sends
  *           it over USB-MIDI), played straight from flash (fm1_flash_map). With none there, COWBELL plays the
  *           starter bank compiled in (fw/app/cowbell/starter.c, from make_samples.py --starter)
@@ -18,6 +19,11 @@
  *   02 BEGIN u32 size   the bank's size: sound stops, the bank is gone until END
  *   03 DATA u32 offset + up to 512 bytes, in order (each sector is erased as the data reaches it)
  *   04 END              checks the bank (its CRC) and plays from it
+ *   05 CLOCK            -> u32 ms, u32 raw timer ticks (the two taken together), u32 clocks (F8) received from
+ *                       the MIDI jack, from USB, from Bluetooth, u32 the source followed (0, 1, 2; 255 none), u32
+ *                       the last note on: source << 8 | status byte, u32 Bluetooth: features (1 audio, 2 MIDI) |
+ *                       audio connected << 8 | BLE MIDI state << 16 (fm1.h's fm1_ble_state) | its role << 24,
+ *                       u32 TIMER4 ticks an audio block (128 frames at 44,118 Hz), as measured (0: not yet)
  * each answered F0 7D 43 42 <0x40 | cmd> <status> <packed u32 ...> F7 (status 0: done) over USB / BLE. */
 #include <stdint.h>
 #include <string.h>
@@ -27,6 +33,7 @@
 #include "instrument.h"
 #include "fm_patch.h"
 #include "hb_module.h"
+#include "clock_source.h"
 #include "cowbell/samples.h"
 typedef struct {                                /* fm1-dock's font format (tools/gen_font.py): proportional */
     uint8_t h, pad, first, last;
@@ -80,6 +87,8 @@ static int fl_erase(uint32_t at)
     for (k = 0; k < 200; k++) { if ((r = fm1_flash_erase(at)) != FM1_FLASH_BUSY) return r; fm1_device_delay(1); }
     return FM1_FLASH_BUSY;
 }
+
+#include "settings_log.h"
 
 /* ================================================================ the sample bank */
 
@@ -280,14 +289,46 @@ static void leds_update(uint32_t now)
 /* ================================================================ the rest of the host */
 
 static uint32_t ev_ticks, in_midi;
+
+/* ---- the audio blocks' times, for MIDI notes in (cb_midi_fast). TIMER4 (board/device.c): free-running, read
+ * straight from its register (safe in the audio interrupt, which runs during Flash writes); its rate is measured
+ * here against the blocks, not assumed */
+#define T4_COUNT (*(volatile uint32_t *)0x10804U)
+volatile uint32_t cb_frame;                     /* hb_module.h: the frame the block being rendered starts at */
+static volatile uint32_t ab_n, ab_t;            /* the latest block: its number (cb_frame / 128) and start tick */
+static volatile uint32_t ab_tpb;                /* TIMER4 ticks a block, measured over 256 blocks; 0: not yet */
+static uint32_t ab_rn, ab_rt;                   /* the measure's start */
+static volatile uint32_t mn_fast;               /* MIDI notes that took this path */
+static uint8_t state;                           /* 0 starting, 1 no bank, 2 playing */
+static FM1_AUDIO_CODE void block_time(void)
+{
+    uint32_t t = T4_COUNT, n = ab_n + 1u, tpb = ab_tpb;
+    if (tpb && t - ab_t > tpb + (tpb >> 2)) { ab_rn = n; ab_rt = t; }   /* a gap (muted): measure afresh */
+    else if (n - ab_rn == 256u) { ab_tpb = (t - ab_rt) >> 8; ab_rn = n; ab_rt = t; }
+    ab_t = t;
+    __asm__ volatile("" ::: "memory");
+    ab_n = n;
+    cb_frame = n * FM1_BLOCK_FRAMES;
+}
+/* the frame a note arriving now starts at: as far into the next block as it came into this one, so every note
+ * is one block (2.9 ms) late, the same for all. Without a measure, or with the audio stopped: the next block */
+static uint32_t note_due(void)
+{
+    uint32_t n, t, tpb = ab_tpb, e;
+    do { n = ab_n; t = ab_t; __asm__ volatile("" ::: "memory"); } while (n != ab_n);
+    e = T4_COUNT - t;
+    if (!tpb || e >= tpb + (tpb >> 3)) return (n + 1u) * FM1_BLOCK_FRAMES;
+    if (e >= tpb) e = tpb - 1u;
+    return (n + 1u) * FM1_BLOCK_FRAMES + (uint32_t)((uint64_t)e * FM1_BLOCK_FRAMES / tpb);
+}
 static uint32_t h_ms(void) { return fm1_millis(); }
 static uint32_t h_ticks(void) { return in_midi ? ev_ticks : fm1_device_ticks(); }   /* a MIDI byte's arrival */
 static void h_log(const char *s) { (void)s; }
 static void h_log_u32(const char *s, uint32_t v) { (void)s; (void)v; }
 static uint32_t rnd = 0x1234567u;
 static uint32_t h_rand(void) { rnd = rnd * 1664525u + 1013904223u; return rnd; }
-static int h_load(void *p, uint32_t n) { (void)p; (void)n; return -1; }
-static void h_save(const void *p, uint32_t n) { (void)p; (void)n; }
+static int h_load(void *p, uint32_t n) { return settings_load(p, n); }
+static void h_save(const void *p, uint32_t n) { (void)settings_save(p, n); }
 static void h_midi_send(uint32_t st, uint32_t d1, uint32_t d2)
 {
     uint8_t m[3] = {(uint8_t)st, (uint8_t)(d1 & 127u), (uint8_t)(d2 & 127u)};
@@ -307,19 +348,39 @@ static const hb_host_t HOST = {
 
 /* ================================================================ MIDI in: routing task -> control task */
 
+/* Bluetooth: on at power-on (the SDK's own default: MIDI and audio); the module's setting says otherwise. The SDK
+ * may be busy, so bt_poll() asks again until it takes it; what comes in over Bluetooth is dropped at once */
+static volatile uint8_t bt_want = 1;
+static uint8_t bt_is = 1;
+void cb_bluetooth(unsigned on) { bt_want = on != 0; }
+static void bt_poll(void)
+{
+    uint8_t want = bt_want;
+    if (want != bt_is && !fm1_bluetooth_configure(want ? FM1_BT_AUDIO | FM1_BT_MIDI : 0)) bt_is = want;
+}
+
 #define MQ 64u
 static struct { uint32_t t; uint8_t m[3], n; } mq[MQ];
 static volatile uint32_t mq_w, mq_r;
+static clock_src_t clk_src = {0, CLOCK_NONE, {0, 0, 0}};
+static volatile uint32_t f8_in[3], last_note;     /* for the CLOCK answer: what came in, before any filter */
 void fm1_app_midi_received(unsigned source, const uint8_t *m, size_t n)
 {
     uint32_t w = mq_w, i;
-    (void)source;
-    if (!m || !n || n > 3u || w - mq_r >= MQ) return;
-    mq[w % MQ].t = fm1_device_ticks();
+    if (source == FM1_MIDI_BLE && !bt_want) return;
+    if (m && n == 1u && m[0] == 0xF8u && source < 3u) f8_in[source]++;
+    if (m && n == 3u && (m[0] & 0xF0u) == 0x90u && m[2]) {
+        last_note = source << 8 | m[0];
+        if (state == 2u && cb_midi_fast(m[0], m[1], m[2], note_due())) { mn_fast++; return; }
+    }
+    if (!m || !n || n > 3u || !clock_accept(&clk_src, source, m[0], fm1_millis()) || w - mq_r >= MQ) return;
+    mq[w % MQ].t = fm1_millis() * 24000u;       /* 24 MHz by the system's ms: not from the raw timer, whose rate
+                                                 * under this SDK is not measured (CLOCK tells it) */
     for (i = 0; i < 3u; i++) mq[w % MQ].m[i] = i < n ? m[i] : 0;
     mq[w % MQ].n = (uint8_t)n;
     __asm__ volatile("" ::: "memory");
     mq_w = w + 1u;
+    fm1_control_request();                      /* the control task now, not at its next turn */
 }
 
 /* SysEx (the upload): routing task -> control task, whole frames */
@@ -364,9 +425,9 @@ static uint32_t pack7(const uint8_t *in, uint32_t n, uint8_t *out)
 }
 static void reply(uint32_t cmd, uint32_t status, const uint32_t *v, uint32_t nv)
 {
-    uint8_t raw[16], m[40];
+    uint8_t raw[36], m[52];
     uint32_t i, n = 0;
-    for (i = 0; i < nv && i < 4u; i++) { raw[4 * i] = (uint8_t)v[i]; raw[4 * i + 1] = (uint8_t)(v[i] >> 8);
+    for (i = 0; i < nv && i < 9u; i++) { raw[4 * i] = (uint8_t)v[i]; raw[4 * i + 1] = (uint8_t)(v[i] >> 8);
                                          raw[4 * i + 2] = (uint8_t)(v[i] >> 16); raw[4 * i + 3] = (uint8_t)(v[i] >> 24); }
     m[n++] = 0xF0; m[n++] = 0x7D; m[n++] = 0x43; m[n++] = 0x42;
     m[n++] = (uint8_t)(0x40u | cmd); m[n++] = (uint8_t)(status & 0x7Fu);
@@ -375,7 +436,6 @@ static void reply(uint32_t cmd, uint32_t status, const uint32_t *v, uint32_t nv)
     for (i = 0; i < 50u && fm1_midi_send(m, n) == -2; i++) fm1_device_delay(1);
 }
 
-static uint8_t state;                           /* 0 starting, 1 no bank, 2 playing */
 static uint32_t up_size, up_next, up_erased, up_active;
 static uint8_t up_buf[600];
 
@@ -391,7 +451,7 @@ static void screen_message(const char *l1, const char *l2, const char *l3)
 
 static void sysex(const uint8_t *m, uint32_t n)
 {
-    uint32_t cmd = m[4], len = unpack7(m + 5, n - 6u, up_buf, sizeof up_buf), v[4];
+    uint32_t cmd = m[4], len = unpack7(m + 5, n - 6u, up_buf, sizeof up_buf), v[9];
     switch (cmd) {
     case 0x01:
         v[0] = cb_bank_n; v[1] = BANK_MAX; v[2] = FW_VERSION; v[3] = starter;
@@ -444,6 +504,19 @@ static void sysex(const uint8_t *m, uint32_t n)
         }
         break;
     }
+    case 0x05: {
+        struct fm1_bluetooth_status bs = {0};
+        struct fm1_ble_status ls = {0};
+        fm1_bluetooth_get_status(&bs);
+        fm1_ble_get_status(&ls);
+        v[0] = fm1_millis(); v[1] = fm1_device_ticks();
+        v[2] = f8_in[0]; v[3] = f8_in[1]; v[4] = f8_in[2];
+        v[5] = clk_src.src; v[6] = last_note;
+        v[7] = bs.features | (uint32_t)bs.audio_connected << 8 | (uint32_t)ls.state << 16 | (uint32_t)ls.role << 24;
+        v[8] = ab_tpb;
+        reply(cmd, 0, v, 9);
+        break;
+    }
     default:
         reply(cmd, 0x7F, 0, 0);
     }
@@ -474,6 +547,7 @@ void groove_screen_control(void)
     cb_dbg[0]++; cb_dbg[1] |= c.keys; cb_dbg[2] |= c.buttons; cb_dbg[4] = state; cb_dbg[5] += (uint32_t)(c.encoders[0] != 0);
     (void)groove_master_update(c.knob);         /* MASTER: the output level the mixer applies */
 
+    bt_poll();
     while (sq_r != sq_w) {                      /* uploads first: they own the screen while they run */
         sysex(sq[sq_r % SQ], sq_n[sq_r % SQ]);
         sq_r++;
@@ -550,6 +624,7 @@ FM1_AUDIO_CODE int cowbell_block(int32_t *out)
 {
     uint32_t i;
     cb_dbg[3]++;
+    block_time();
     for (i = 0; i < FM1_BLOCK_WORDS; i++) { blk[i] = 0; __asm__ volatile("" ::: "memory"); }
     if (state == 2u && cb_bank_n)
         hb_module.render(blk, FM1_BLOCK_FRAMES);

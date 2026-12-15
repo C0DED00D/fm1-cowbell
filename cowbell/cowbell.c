@@ -70,7 +70,17 @@ typedef struct {
     uint8_t swing, rev, solo, pad[3];           /* solo: part + 1, 0: none */
 } pat_t;
 #define STORE_MAGIC 0x4C424357u                 /* "WCBL" */
-typedef struct { uint32_t magic, version; pat_t mem[NMEM]; } store_t;
+/* version 2 appends a MIDI channel (now in cfg, below; read only where cfg was never saved): a version 1 record is
+ * its prefix, and loads as one (init) */
+typedef struct { uint32_t magic, version; pat_t mem[NMEM]; uint8_t midi_ch, pad2[3]; } store_t;
+#define STORE_V1_SIZE ((uint32_t)__builtin_offsetof(store_t, midi_ch))
+#define STORE_VERSION 2u
+#define MIDI_CH_DEF 1u                          /* midi_ch: 1..16, 0: every channel */
+/* the MIDI settings, the host's settings record (load / save): saved when FUNC is let go, playing or not */
+typedef struct { uint8_t ver, midi_ch, no_start, bt_off; } cfg_t;   /* no_start 1: MIDI Start / Stop / Continue do nothing;
+                                                 * bt_off 1: Bluetooth off (the FM-1 firmware only) */
+static cfg_t cfg = {1, MIDI_CH_DEF, 0, 0};
+static uint8_t cfg_dirty;
 static store_t S;
 static pat_t *volatile P;                       /* the memory playing */
 static uint8_t cur_mem;
@@ -94,6 +104,16 @@ typedef struct { uint8_t part, vel, keyv; int8_t semis; } hit_t;
 static hit_t hitq[HQ];
 static volatile uint32_t hq_w, hq_r;
 
+#ifdef CB_MIDI_FAST
+/* MIDI notes straight from the host's MIDI task into render(), past the main loop (whose delay varies with the
+ * screen's drawing): each at its own frame, `due` on the host's frame count (cb_frame). A one-way ring */
+typedef struct { hit_t h; uint32_t due; } fhit_t;
+#define FQ 32u
+#define FQ_STALE 2048u                          /* frames: a note this late (the sound was stopped) is dropped */
+static fhit_t fq[FQ];
+static volatile uint32_t fq_w, fq_r;
+#endif
+
 /* ---- the sequencer (render's) */
 static volatile uint8_t playing, cur_step, want_play, want_stop, want_cont;
 static uint32_t sfr, slen;                      /* frames into the step, the step's length */
@@ -116,6 +136,7 @@ static uint32_t ext_last_ms, ext_t24, ext_n;
 static volatile uint32_t ext_mark;              /* clocks received since FA, read by render */
 static uint8_t ext_start;                       /* FA came with a clock running: start on its next tick */
 static uint32_t ext_mark_seen;
+static uint8_t ext_run;                         /* the master runs: FA or FB came, and no FC since (main loop) */
 
 /* ---- the reverb: four combs and two allpasses (Freeverb's lengths), mono */
 static int16_t cb0[1116], cb1[1188], cb2[1277], cb3[1356], ap0[556], ap1[441];
@@ -347,6 +368,9 @@ static CB_AUDIO void render(int32_t *out, uint32_t n)
 {
     int32_t mix[CH], snd[CH];
     uint32_t c, i, k;
+#ifdef CB_MIDI_FAST
+    uint32_t f0 = cb_frame;
+#endif
     while (hq_r != hq_w) {                      /* the main loop's hits: auditions, keys, MIDI */
         const hit_t *h = &hitq[hq_r % HQ];
         start_hit(h->part, h->semis, h->vel, h->keyv);
@@ -354,6 +378,15 @@ static CB_AUDIO void render(int32_t *out, uint32_t n)
     }
     for (c = 0; c + CH <= n; c += CH) {
         int32_t rev = P->rev;
+#ifdef CB_MIDI_FAST
+        while (fq_r != fq_w) {                  /* MIDI notes due in this chunk (or late) */
+            const fhit_t *f = &fq[fq_r % FQ];
+            int32_t d = (int32_t)(f->due - (f0 + c));
+            if (d >= (int32_t)CH) break;
+            if (d > -(int32_t)FQ_STALE) start_hit(f->h.part, f->h.semis, f->h.vel, f->h.keyv);
+            fq_r++;
+        }
+#endif
         seq_chunk();
         for (i = 0; i < CH; i++) { mix[i] = 0; snd[i] = 0; __asm__ volatile("" ::: "memory"); }   /* no memset call */
         for (k = 0; k < NV; k++) {
@@ -422,6 +455,17 @@ static void show_num(int32_t v, int sign)
     int32_t a = v < 0 ? -v : v, i = 3;
     do { b[i--] = (char)('0' + a % 10); a /= 10; } while (a && i >= 0);
     if (i >= 0 && (v < 0 || (sign && v > 0))) b[i] = v < 0 ? '-' : ' ';
+    show(b);
+}
+
+static void show_ch(void)                       /* "C 10", "C  1", "ALL" */
+{
+    char b[5] = "ALL ";
+    if (cfg.midi_ch) {
+        b[0] = 'C'; b[1] = ' ';
+        b[2] = cfg.midi_ch >= 10u ? '1' : ' ';
+        b[3] = (char)('0' + cfg.midi_ch % 10u);
+    }
     show(b);
 }
 
@@ -550,14 +594,36 @@ static void encoder(uint32_t id, int32_t d)
         break;
     }
     case HB_ENC_KNOB1:
+        if (func) {                             /* FUNC + TEMPO: the MIDI channel (ALL, 1..16) */
+            cfg.midi_ch = (uint8_t)clampi(cfg.midi_ch + d, 0, 16);
+            cfg_dirty = 1;
+            show_ch();
+            break;
+        }
         pt->bpm = (uint16_t)clampi(pt->bpm + d, 40, 300);
         show_num(pt->bpm, 0);
         break;
     case HB_ENC_KNOB2:
+        if (func) {                             /* FUNC + SWING: follow MIDI Start / Stop (right: ON, left: OFF) */
+            cfg.no_start = d < 0;
+            if (cfg.no_start) ext_start = 0;
+            cfg_dirty = 1;
+            show(cfg.no_start ? " OFF" : "  ON");
+            break;
+        }
         pt->swing = (uint8_t)clampi(pt->swing + d, 50, 75);
         show_num(pt->swing, 0);
         break;
     case HB_ENC_KNOB3:
+#ifdef CB_BLUETOOTH
+        if (func) {                             /* FUNC + REVERB: Bluetooth (right: ON, left: OFF) */
+            cfg.bt_off = d < 0;
+            cfg_dirty = 1;
+            cb_bluetooth(!cfg.bt_off);
+            show(cfg.bt_off ? " OFF" : "  ON");
+            break;
+        }
+#endif
         pt->rev = (uint8_t)clampi(pt->rev + d * 4, 0, 128);
         show_num(pt->rev * 100 / 128, 0);
         break;
@@ -571,14 +637,21 @@ static void encoder(uint32_t id, int32_t d)
 static void button(uint32_t id, uint32_t down)
 {
     pat_t *pt = P;
-    if (id == HB_BTN_GLO) { func = (uint8_t)down; return; }
+    if (id == HB_BTN_GLO) {
+        func = (uint8_t)down;
+        if (!down && cfg_dirty) { cfg_dirty = 0; H->save(&cfg, sizeof cfg); }
+        return;
+    }
     if (!down)
         return;
     switch (id) {
     case HB_BTN_PLAY:
         if (playing) want_stop = 1;
         else if (func) want_cont = 1;
-        else want_play = 1;
+        else {
+            if (ext_bpm10 && !ext_run) ext_mark = 0;   /* the master's clock runs but it is stopped: step 1 is now */
+            want_play = 1;
+        }
         break;
     case HB_BTN_REC: rec ^= 1u; break;
     case HB_BTN_SEQ: step_mode ^= 1u; held_step = -1; hold_k = -1; acc_held = 0; roll_part = 0xFF; break;
@@ -619,8 +692,10 @@ static void ui(uint32_t ev, int32_t arg)
     }
 }
 
-/* MIDI: channel 10 notes 36..43 play the parts; other channels play the selected part chromatically.
- * Clock: F8 sets the tempo and the phase, FA / FB / FC start, continue, stop. */
+/* MIDI: notes on the channel (cfg.midi_ch; FUNC + TEMPO sets it) play the selected part chromatically, as the
+ * keys do (C4 = its own pitch); notes on other channels are ignored. CC 123 on the channel cuts every voice.
+ * Clock, on any channel (it has none): F8 sets the tempo and the phase, FA / FB / FC start, continue, stop,
+ * unless cfg.no_start (FUNC + SWING): then only PLAY does, and FA just marks the master's step 1. */
 static void midi(uint32_t st, uint32_t d1, uint32_t d2)
 {
     uint32_t kind = st & 0xF0u;
@@ -641,21 +716,39 @@ static void midi(uint32_t st, uint32_t d1, uint32_t d2)
     }
     if (st == 0xFAu) {                          /* with a clock running, start on its next tick; without, now */
         ext_mark = 0;
+        ext_run = 1;
+        if (cfg.no_start) return;
         if (ext_bpm10) ext_start = 1; else want_play = 1;
         return;
     }
-    if (st == 0xFBu) { want_cont = 1; return; }
-    if (st == 0xFCu) { ext_start = 0; want_stop = 1; return; }
-    if (kind == 0x90u && d2) {
-        if ((st & 15u) == 9u) {
-            if (d1 >= 36u && d1 < 36u + NP) queue_hit(d1 - 36u, 0, d2, 0);
-        } else
-            queue_hit(sel, key_semis(d1), d2, 1);
-    } else if (kind == 0xB0u && d1 == 123u) {
+    if (st == 0xFBu) { ext_run = 1; if (!cfg.no_start) want_cont = 1; return; }
+    if (st == 0xFCu) { ext_run = 0; ext_start = 0; if (!cfg.no_start) want_stop = 1; return; }
+    if (kind < 0x80u || kind > 0xE0u || (cfg.midi_ch && (st & 15u) + 1u != cfg.midi_ch))
+        return;
+    if (kind == 0x90u && d2)
+        queue_hit(sel, key_semis(d1), d2, 1);
+    else if (kind == 0xB0u && d1 == 123u) {
         uint32_t i;
         for (i = 0; i < NV; i++) voice_cut(&V[i]);
     }
 }
+#ifdef CB_MIDI_FAST
+/* the host's MIDI task (hb_module.h): a note on, on our channel, played at frame `due` (cb_frame's count); 1:
+ * taken, 0: the host hands it to midi() as usual. Reads sel, cfg and the pattern as the main loop leaves them */
+int cb_midi_fast(uint32_t st, uint32_t d1, uint32_t d2, uint32_t due)
+{
+    uint32_t w = fq_w;
+    fhit_t *f;
+    if ((st & 0xF0u) != 0x90u || !d2 || (cfg.midi_ch && (st & 15u) + 1u != cfg.midi_ch) || w - fq_r >= FQ)
+        return 0;
+    f = &fq[w % FQ];
+    f->h.part = sel; f->h.semis = (int8_t)key_semis(d1 & 127u); f->h.vel = (uint8_t)(d2 & 127u); f->h.keyv = 1;
+    f->due = due;
+    __asm__ volatile("" ::: "memory");
+    fq_w = w + 1u;
+    return 1;
+}
+#endif
 static void note(uint32_t ch, uint32_t key, uint32_t vel) { midi((vel ? 0x90u : 0x80u) | (ch & 15u), key, vel); }
 static void cc(uint32_t ch, uint32_t num, uint32_t val) { midi(0xB0u | (ch & 15u), num, val); }
 
@@ -688,6 +781,12 @@ static void seg_digit(int32_t x, int32_t y, char ch)
         {3, 0, 10, 3}, {13, 3, 3, 11}, {13, 16, 3, 11}, {3, 27, 10, 3}, {0, 16, 3, 11}, {0, 3, 3, 11}, {3, 13, 10, 3}};
     uint32_t i;
     if (ch == 'x') m = 0x76u;                   /* a ratchet's x: an H, near enough on seven segments */
+    if (ch == 'C') m = 0x39u;
+    if (ch == 'A') m = 0x77u;
+    if (ch == 'L') m = 0x38u;
+    if (ch == 'O') m = 0x3Fu;
+    if (ch == 'N') m = 0x37u;
+    if (ch == 'F') m = 0x71u;
     for (i = 0; i < 7u; i++)
         H->fill(x + R[i][0], y + R[i][1], R[i][2], R[i][3], (m >> i & 1u) ? C_RED : C_REDOFF);
 }
@@ -755,7 +854,7 @@ static void knob_draw(const cb_img_t *img, const uint16_t *base, uint16_t *buf, 
 /* what is on the screen, to redraw only what changed */
 static struct {
     int32_t more_a, fever_a, presc_a;
-    char seg[5], head[32], left[8], right[16];
+    char seg[5], head[32], left[8], right[16], label[16];
     uint8_t steps[NS], parts;
 } drawn;
 static int32_t more_a = -135;                   /* the MORE pointer, gliding to its value */
@@ -790,7 +889,7 @@ static int store_save(void)                     /* 0: saved; what was saved is t
 {
     uint32_t h;
     S.magic = STORE_MAGIC;
-    S.version = 1;
+    S.version = STORE_VERSION;
     h = store_hash();
     if (H->bank_save(&S, sizeof S) != 0) return -1;
     s_saved_hash = s_hash = h;
@@ -818,7 +917,6 @@ static void draw(uint32_t full)
         txt(4, 2, 72, 0, "COWBELL", C_LIGHT, C_DARK, 0);
         H->fill(4, 24, 84, 38, C_LED);
         H->fill(60, 86, 120, 116, C_DARK);
-        txt(60, 202, 120, 0, "MORE", C_LIGHT, C_PANEL, 1);
         txt(96, 70, 60, 0, "FEVER", C_PLUM, C_PANEL, 1);
         txt(160, 70, 80, 0, "PRESCRIPT", C_PLUM, C_PANEL, 1);
         memset(&drawn, 0xFF, sizeof drawn);
@@ -864,6 +962,14 @@ static void draw(uint32_t full)
             t = saved_msg == 1 ? "SAVED" : saved_msg == 2 ? "STOP FIRST" : "SAVE FAILED";
         else
             t = 0;
+        if (func && !t) {                       /* FUNC held: the MIDI settings (FUNC + TEMPO, FUNC + SWING) */
+            t = cfg.midi_ch ? "MIDI CH " : "MIDI ALL";
+            while (*t) *q++ = *t++;
+            if (cfg.midi_ch >= 10u) *q++ = '1';
+            if (cfg.midi_ch) *q++ = (char)('0' + cfg.midi_ch % 10u);
+            t = cfg.no_start ? " START OFF" : " START ON";
+            while (*t) *q++ = *t++;
+        } else {
         *q++ = 'M'; if (cur_mem + 1u >= 10u) *q++ = '1'; *q++ = (char)('0' + (cur_mem + 1u) % 10u); *q++ = ' ';
         if (t) { while (*t) *q++ = *t++; }
         else {
@@ -874,9 +980,19 @@ static void draw(uint32_t full)
             t = nm;
             while (*t && q < b + 19) *q++ = *t++;      /* 160 px: 20 characters */
         }
+        }
         *q = 0;
         if (strdiff(drawn.head, b, sizeof drawn.head))
             txt(80, 2, 160, 0, b, C_LIGHT, C_DARK, 0);
+    }
+
+    {   /* under the big knob: its name; FUNC held: Bluetooth's setting (FUNC + REVERB) */
+        const char *l = "MORE";
+#ifdef CB_BLUETOOTH
+        if (func) l = cfg.bt_off ? "BLUETOOTH OFF" : "BLUETOOTH ON";
+#endif
+        if (strdiff(drawn.label, l, sizeof drawn.label))
+            txt(60, 202, 120, 0, l, C_LIGHT, C_PANEL, 1);
     }
 
     /* the 7-segment: the tempo, or the value being turned */
@@ -982,6 +1098,7 @@ static void defaults(void)
             for (s = 0; s < NS; s++) pt->step[p][s].pitch = NO_LOCK;
         }
     }
+    S.midi_ch = MIDI_CH_DEF;
     /* memory 1: a groove to start from */
     for (s = 0; s < NS; s += 2u) S.mem[0].step[0][s].on = 1;
     S.mem[0].step[0][0].acc = S.mem[0].step[0][8].acc = 1;
@@ -1000,10 +1117,25 @@ static int init(const hb_host_t *h)
     for (k = 0; k < 27u; k++) key_step[k] = key_black[k] = -1;
     for (k = 0; k < 16u; k++) key_step[WHITE[k]] = (int8_t)k;
     for (k = 0; k < 11u; k++) key_black[BLACK[k]] = (int8_t)k;
-    if (H->bank_load(&S, sizeof S) != 0 || S.magic != STORE_MAGIC || S.version != 1u)
+    if (H->bank_load(&S, sizeof S) == 0 && S.magic == STORE_MAGIC && S.version == STORE_VERSION) {
+        if (S.midi_ch > 16u) S.midi_ch = MIDI_CH_DEF;
+    } else if (H->bank_load(&S, STORE_V1_SIZE) == 0 && S.magic == STORE_MAGIC && S.version == 1u) {
+        S.midi_ch = MIDI_CH_DEF;                /* the patterns from before the channel: kept */
+        S.pad2[0] = S.pad2[1] = S.pad2[2] = 0;
+    } else
         defaults();
     S.magic = STORE_MAGIC;                      /* (defaults: unsaved until the first edit, as before) */
-    S.version = 1;
+    S.version = STORE_VERSION;
+    {   /* the MIDI settings; never saved: the channel from a version 2 store, else the defaults */
+        cfg_t c;
+        cfg.ver = 1; cfg.midi_ch = S.midi_ch; cfg.no_start = 0; cfg.bt_off = 0;
+        if (H->load(&c, sizeof c) == 0 && c.ver == 1u && c.midi_ch <= 16u && c.no_start <= 1u && c.bt_off <= 1u)
+            cfg = c;
+        cfg_dirty = 0;
+#ifdef CB_BLUETOOTH
+        cb_bluetooth(!cfg.bt_off);
+#endif
+    }
     s_saved_hash = s_hash = store_hash();
     s_chg_ms = s_look_ms = H->ms();
     s_fail_ms = 0;
