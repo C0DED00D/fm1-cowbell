@@ -105,15 +105,23 @@ static uint64_t clk_t[200000];                  /* the clocks sent */
 static int n_clk;
 static int fa_before_clock = -1;                /* send FA just before this clock (its index) */
 static int fa_at = -1;                          /* the index of the first clock after FA */
+static int clk_drop;                            /* lose every clk_drop-th clock after FA's (0: none), as a byte lost */
+static double clk_jit;                          /* frames: each clock comes up to this much late, at random */
+static int n_dropped;
+static double clk_late(int n)                   /* a fixed pseudo-random lateness for clock n */
+{
+    return clk_jit * (double)(((uint32_t)n * 2654435761u) >> 22) / 1023.0;
+}
 
 static void chunk(void)
 {
     int32_t out[2 * CH];
     uint32_t q, a, i, live;
-    while (clk_period > 0 && clk_next <= (double)T) {
+    while (clk_period > 0 && clk_next + clk_late(n_clk) <= (double)T) {
         if (n_clk == fa_before_clock) { midi(0xFAu, 0, 0); fa_at = n_clk; }
-        midi(0xF8u, 0, 0);
-        if (n_clk < 200000) clk_t[n_clk] = T;
+        if (clk_drop && fa_at >= 0 && n_clk > fa_at + 1 && n_clk % clk_drop == 0) n_dropped++;
+        else midi(0xF8u, 0, 0);
+        if (n_clk < 200000) clk_t[n_clk] = clk_jit > 0 ? (uint64_t)(clk_next + 0.5) : T;   /* the master's time */
         n_clk++;
         clk_next += clk_period;
     }
@@ -720,6 +728,39 @@ static void ext_follow(double bpm, uint32_t swing, const char *what)
               what, (long long)worst);
     }
 }
+/* a 170 bpm clock that loses a byte now and then (every `drop`-th clock) and comes up to `jit_ms` late at random:
+ * the lost clocks are counted back in, so the steps stay on the master's clocks for good (each one left out
+ * would put every step after it a clock, 1/24 beat, behind) */
+static void ext_lost(int drop, double jit_ms, const char *what)
+{
+    uint64_t start;
+    int i, k, nst = 0, bars = 16;
+    static int64_t off[256];
+    int64_t worst = 0, sum = 0;
+    uint32_t s;
+    clear_all(P);
+    for (s = 0; s < 16; s++) P->step[0][s].on = 1;
+    clk_period = SR * 60.0 / (170 * 24.0);
+    clk_next = (double)T;
+    clk_drop = drop; clk_jit = jit_ms * SR / 1000.0; n_dropped = 0;
+    fa_before_clock = n_clk + 48;
+    adv((uint64_t)(clk_period * (48 + 24 * 4 * bars + 6)));
+    start = clk_t[fa_at];
+    for (i = 0; i < NH; i++) if (!HL[i].live && HL[i].t + 32 >= start && nst < 256) off[nst++] = (int64_t)HL[i].t;
+    CHECK(nst >= 16 * bars - 1, "%s: every step played (%d)", what, nst);
+    for (k = 64; k < nst && fa_at + 6 * k < n_clk; k++) {
+        int64_t a = off[k] - (int64_t)clk_t[fa_at + 6 * k];
+        sum += a;
+        if (a < 0) a = -a;
+        if (a > worst) worst = a;
+    }
+    printf("    %s: %d clocks lost, %u counted back in; tempo %u.%u; after 4 bars: mean %lld, worst %lld frames\n", what,
+           n_dropped, cb_clk_filled, ext_bpm10 / 10, ext_bpm10 % 10, (long long)(k > 64 ? sum / (k - 64) : 0), (long long)worst);
+    CHECK((int)cb_clk_filled == n_dropped, "%s: each lost clock counted back in (%d lost, %u)", what, n_dropped, cb_clk_filled);
+    CHECK(ext_bpm10 >= 1695 && ext_bpm10 <= 1705, "%s: the tempo read as 170 (%u / 10)", what, ext_bpm10);
+    CHECK(worst <= 64 + (int64_t)(clk_jit / 2), "%s: the steps stay on the master's clocks (worst %lld frames)", what,
+          (long long)worst);
+}
 static void t_ext_clock(void)
 {
     pid_t pid;
@@ -731,6 +772,16 @@ static void t_ext_clock(void)
         pid = fork();
         if (pid == 0) { int f0 = fails; ext_follow(c[i].bpm, c[i].swing, c[i].what); fflush(stdout), _exit(fails > f0); }
         { int st; waitpid(pid, &st, 0); checks++; if (!WIFEXITED(st) || WEXITSTATUS(st)) fails++; }
+    }
+    {   struct { int drop; double jit; const char *what; } l[] = {{0, 3.0, "170 bpm, jittery"},
+            {47, 0.0, "170 bpm, a clock lost in 47"}, {47, 3.0, "170 bpm, jittery, a clock lost in 47"},
+            {29, 6.0, "170 bpm, 6 ms of jitter, a clock lost in 29"}};
+        for (i = 0; i < 4; i++) {
+            fflush(stdout);
+            pid = fork();
+            if (pid == 0) { int f0 = fails; ext_lost(l[i].drop, l[i].jit, l[i].what); fflush(stdout), _exit(fails > f0); }
+            { int st; waitpid(pid, &st, 0); checks++; if (!WIFEXITED(st) || WEXITSTATUS(st)) fails++; }
+        }
     }
     /* the clock goes away: back on the internal tempo; FC stops, FB continues */
     {
@@ -870,7 +921,8 @@ static void t_midi_channel(void)
     midi(0xFAu, 0, 0); adv(64);
     CHECK(playing, "FA starts it on any channel setting");
     midi(0xFCu, 0, 0); adv(64);
-    /* the MIDI settings are saved as FUNC is let go, also while playing, and come back after a power-off */
+    /* the MIDI settings are saved once FUNC is let go and the sequencer stops (a flash write while playing could
+     * hold the MIDI input up), and come back after a power-off */
     btn(HB_BTN_PLAY); adv(512);
     n_saves = n_set = 0;
     ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0);
@@ -878,11 +930,12 @@ static void t_midi_channel(void)
     CHECK(n_set == 0, "not at every click");
     draw(0);
     CHECK(strcmp(drawn.head, "MIDI CH 7 START OFF") == 0, "the header shows both ('%s')", drawn.head);
-    ui(HB_EV_BTN_UP | HB_BTN_GLO, 0);
-    CHECK(playing && n_set == 1 && n_saves == 0, "saved while playing, without the patterns (%d, %d)", n_set, n_saves);
-    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0); ui(HB_EV_BTN_UP | HB_BTN_GLO, 0);
+    ui(HB_EV_BTN_UP | HB_BTN_GLO, 0); draw(0); adv(512);
+    CHECK(playing && n_set == 0, "not saved while playing (%d)", n_set);
+    btn(HB_BTN_PLAY); adv(512); draw(0);
+    CHECK(!playing && n_set == 1 && n_saves == 0, "saved once stopped, without the patterns (%d, %d)", n_set, n_saves);
+    ui(HB_EV_BTN_DOWN | HB_BTN_GLO, 0); ui(HB_EV_BTN_UP | HB_BTN_GLO, 0); draw(0);
     CHECK(n_set == 1, "FUNC alone saves nothing");
-    playing = 0;
     cfg.midi_ch = 3; cfg.no_start = 0;
     init(&HOST);
     CHECK(cfg.midi_ch == 7 && cfg.no_start == 1, "after a power-off: channel 7, start off (%d, %d)", cfg.midi_ch, cfg.no_start);

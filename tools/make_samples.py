@@ -378,14 +378,26 @@ BANK = [
 # ---------------------------------------------------------------------------------------------------------
 # Conditioning: DC removal, trim, normalize
 
+HIT_DB = -24                                                      # the hit: within 24 dB of the peak
+HIT_BACK = 0.00025                                                # back to a zero crossing: at most 0.25 ms
+
+
 def trim(x, max_sec, cap_fade=0.03):
-    """Start at the attack, end at -60 dB (or max_sec), fade the last few ms to exactly 0.
+    """Start at the hit, end at -60 dB (or max_sec), fade the last few ms to exactly 0.
+
+    The start is where the hit is: the first sample within HIT_DB of the peak, moved back to the zero crossing
+    just before it (at most HIT_BACK s) so it starts from nothing, with no click. Whatever comes before (a
+    recording's noise or a slow lead-in, 2 ms of it in 707) would only make the sound late.
 
     A recording's noise floor can sit near -60 dB: the end threshold is then raised to 8 dB over the floor
     (measured, window by window like the envelope, on the silence before the attack), so hiss is not kept."""
     x = biquad(x, "hp", 30)                                       # no DC, no sub rumble
     a = np.abs(x)
-    start = int(np.argmax(a > a.max() * 10 ** (-50 / 20)))
+    start = int(np.argmax(a > a.max() * 10 ** (-50 / 20)))       # the first sign of it (for the noise floor)
+    hit = int(np.argmax(a >= a.max() * 10 ** (HIT_DB / 20)))
+    k, lo = hit, max(start, hit - int(HIT_BACK * FS))
+    while k > lo and x[k - 1] * x[k] > 0:
+        k -= 1
     win = int(0.005 * FS)
     thresh = 1e-3                                                 # -60 dB of the peak
     pre = a[:max(0, start - 4 * win)]                             # the lead-in, short of the attack
@@ -393,7 +405,7 @@ def trim(x, max_sec, cap_fade=0.03):
         npre = len(pre) // win
         floor = float(np.median(pre[:npre * win].reshape(npre, win).max(axis=1))) / a.max()
         thresh = max(thresh, floor * 10 ** (8 / 20))
-    x = x[start:]
+    x = x[k:]
     # envelope: the peak over 5 ms windows; end where it stays below the threshold
     nwin = len(x) // win
     env = np.abs(x[:nwin * win]).reshape(nwin, win).max(axis=1)

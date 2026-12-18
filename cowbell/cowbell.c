@@ -76,7 +76,7 @@ typedef struct { uint32_t magic, version; pat_t mem[NMEM]; uint8_t midi_ch, pad2
 #define STORE_V1_SIZE ((uint32_t)__builtin_offsetof(store_t, midi_ch))
 #define STORE_VERSION 2u
 #define MIDI_CH_DEF 1u                          /* midi_ch: 1..16, 0: every channel */
-/* the MIDI settings, the host's settings record (load / save): saved when FUNC is let go, playing or not */
+/* the MIDI settings, the host's settings record (load / save): saved once FUNC is let go, while stopped (draw) */
 typedef struct { uint8_t ver, midi_ch, no_start, bt_off; } cfg_t;   /* no_start 1: MIDI Start / Stop / Continue do nothing;
                                                  * bt_off 1: Bluetooth off (the FM-1 firmware only) */
 static cfg_t cfg = {1, MIDI_CH_DEF, 0, 0};
@@ -133,9 +133,18 @@ static uint32_t clk_k;                          /* clocks given in this step (6 
 /* external clock (main loop -> render) */
 static volatile uint32_t ext_bpm10;             /* the incoming tempo x 10, 0: none */
 static uint32_t ext_last_ms, ext_t24, ext_n;
-static volatile uint32_t ext_mark;              /* clocks received since FA, read by render */
+static volatile uint32_t ext_mark;              /* clocks since FA (lost ones counted back in), read by render */
+static volatile uint32_t ext_mark_at;           /* the latest clock 12m + 1 (a pair of steps' start), kept for render:
+                                                 * the main loop may hand render several clocks at once */
+static volatile uint32_t ext_due_at;            /* its frame (the host's count), when ext_timed */
+static volatile uint8_t ext_timed;              /* the clock comes with the frame it is due at (cb_clock_fast) */
+static uint32_t ext_v;                          /* ticks: where the last clock was due, on the clock's steady line */
+static uint8_t ext_v_ok;
 static uint8_t ext_start;                       /* FA came with a clock running: start on its next tick */
 static uint32_t ext_mark_seen;
+/* clocks that never came, counted back in (a gap of two clocks or more), and phase jumps (lost by more than a
+ * step): what went wrong, counted for the tests (tests/seq_test.c) */
+static uint32_t cb_clk_filled, cb_clk_jumps;
 static uint8_t ext_run;                         /* the master runs: FA or FB came, and no FC since (main loop) */
 
 /* ---- the reverb: four combs and two allpasses (Freeverb's lengths), mono */
@@ -279,7 +288,7 @@ static CB_AUDIO void step_start(void)
 }
 
 /* one control chunk of the sequencer: start steps, fire the ratchets' hits that are due */
-static CB_AUDIO void seq_chunk(void)
+static CB_AUDIO void seq_chunk(uint32_t fc)     /* fc: the chunk's first frame on the host's count (0: none) */
 {
     uint32_t p;
     if (want_play || want_stop)                 /* a live hit's skip is for the next step of this run only */
@@ -314,20 +323,35 @@ static CB_AUDIO void seq_chunk(void)
         step_start();
     }
     /* following an external clock: 6 clocks a step, the first clock after FA the downbeat (clock 1), so step k
-     * starts on clock 6k + 1. Checked at each pair of steps only (clock 12m + 1), where swing has no say;
-     * err: how early we are (frames). Pull the phase a quarter of the way to it */
-    if (ext_bpm10 && ext_mark && ext_mark != ext_mark_seen && ((ext_mark - 1u) % 12u) == 0) {
-        uint32_t want = ((ext_mark - 1u) / 6u) % NS, have = cur_step;
+     * starts on clock 6k + 1. Set at each pair of steps (clock 12m + 1), where swing has no say; between them
+     * the steps run on the clock's tempo.
+     * Timed (the FM-1: the clock came straight from the MIDI task, with the frame it is due at): the pair starts
+     * on that frame, as gear that steps on the clock does. A step running early is put back to it; one running
+     * late ends, and the pair starts now (its hit at once). Nothing is pulled gradually, so nothing can drift.
+     * Untimed (the clock came through the main loop, whose delay varies): err, how early we are (frames), is
+     * pulled a quarter of the way to it */
+    if (ext_bpm10 && ext_mark_at && ext_mark_at != ext_mark_seen &&
+        (!ext_timed || (int32_t)(ext_due_at - fc) < (int32_t)CH)) {
+        uint32_t mark = ext_mark_at, want = ((mark - 1u) / 6u) % NS, have = cur_step;
         int32_t err;
-        ext_mark_seen = ext_mark;
-        if (have == want) err = (int32_t)sfr;                           /* the step already started */
-        else if ((have + 1u) % NS == want) err = (int32_t)sfr - (int32_t)slen;   /* still in the one before */
-        else err = 0x7FFFFFFF;
-        if (err > (int32_t)slen || err < -(int32_t)slen) {      /* lost: jump */
-            cur_step = (uint8_t)want; sfr = 0; step_start();
+        ext_mark_seen = mark;
+        if (ext_timed) {
+            int32_t into = (int32_t)(fc - ext_due_at);          /* frames the pair should be into it now */
+            uint32_t at = into > 0 && into < (int32_t)slen ? (uint32_t)into : 0u;
+            if (have == want) sfr = at;
+            else if ((have + 1u) % NS == want) { cur_step = (uint8_t)want; sfr = at; step_start(); }
+            else { cur_step = (uint8_t)want; sfr = at; step_start(); cb_clk_jumps++; }
         } else {
-            int32_t f = (int32_t)sfr - err / 4;
-            sfr = f < 0 ? 0 : (uint32_t)f;
+            if (have == want) err = (int32_t)sfr;                       /* the step already started */
+            else if ((have + 1u) % NS == want) err = (int32_t)sfr - (int32_t)slen;   /* still in the one before */
+            else err = 0x7FFFFFFF;
+            if (err > (int32_t)slen || err < -(int32_t)slen) {  /* lost: jump */
+                cur_step = (uint8_t)want; sfr = 0; step_start();
+                cb_clk_jumps++;
+            } else {
+                int32_t f = (int32_t)sfr - err / 4;
+                sfr = f < 0 ? 0 : (uint32_t)f;
+            }
         }
     }
     while (clk_k < 6u && sfr >= clk_k * slen / 6u) { clk_k++; clk_out++; }
@@ -387,7 +411,11 @@ static CB_AUDIO void render(int32_t *out, uint32_t n)
             fq_r++;
         }
 #endif
-        seq_chunk();
+#ifdef CB_MIDI_FAST
+        seq_chunk(f0 + c);
+#else
+        seq_chunk(0);
+#endif
         for (i = 0; i < CH; i++) { mix[i] = 0; snd[i] = 0; __asm__ volatile("" ::: "memory"); }   /* no memset call */
         for (k = 0; k < NV; k++) {
             voice_t *v = &V[k];
@@ -638,8 +666,7 @@ static void button(uint32_t id, uint32_t down)
 {
     pat_t *pt = P;
     if (id == HB_BTN_GLO) {
-        func = (uint8_t)down;
-        if (!down && cfg_dirty) { cfg_dirty = 0; H->save(&cfg, sizeof cfg); }
+        func = (uint8_t)down;                   /* the MIDI settings are saved when it is let go (draw) */
         return;
     }
     if (!down)
@@ -649,7 +676,7 @@ static void button(uint32_t id, uint32_t down)
         if (playing) want_stop = 1;
         else if (func) want_cont = 1;
         else {
-            if (ext_bpm10 && !ext_run) ext_mark = 0;   /* the master's clock runs but it is stopped: step 1 is now */
+            if (ext_bpm10 && !ext_run) ext_mark = ext_mark_at = 0;   /* the master's clock runs, stopped: step 1 is now */
             want_play = 1;
         }
         break;
@@ -696,33 +723,14 @@ static void ui(uint32_t ev, int32_t arg)
  * keys do (C4 = its own pitch); notes on other channels are ignored. CC 123 on the channel cuts every voice.
  * Clock, on any channel (it has none): F8 sets the tempo and the phase, FA / FB / FC start, continue, stop,
  * unless cfg.no_start (FUNC + SWING): then only PLAY does, and FA just marks the master's step 1. */
+static void clock_in(uint32_t st, uint32_t now, uint32_t due, uint32_t timed);
 static void midi(uint32_t st, uint32_t d1, uint32_t d2)
 {
     uint32_t kind = st & 0xF0u;
-    if (st == 0xF8u) {
-        uint32_t now = H->ticks();
-        ext_last_ms = H->ms();
-        ext_mark++;
-        if (ext_start) { ext_start = 0; want_play = 1; }   /* FA, then this clock: the downbeat */
-        if (++ext_n == 1u) ext_t24 = now;
-        else if (ext_n == 25u) {                /* 24 clocks: one beat */
-            uint32_t dt = now - ext_t24, b = dt ? 1440000000u / (dt / 10u + 1u) : 0;   /* bpm x 10 */
-            if (b >= 300u && b <= 3000u)
-                ext_bpm10 = ext_bpm10 ? (ext_bpm10 * 3u + b) / 4u : b;
-            ext_t24 = now;
-            ext_n = 1;
-        }
+    if (st >= 0xF8u) {
+        if (st == 0xF8u || st == 0xFAu || st == 0xFBu || st == 0xFCu) clock_in(st, H->ticks(), 0, 0);
         return;
     }
-    if (st == 0xFAu) {                          /* with a clock running, start on its next tick; without, now */
-        ext_mark = 0;
-        ext_run = 1;
-        if (cfg.no_start) return;
-        if (ext_bpm10) ext_start = 1; else want_play = 1;
-        return;
-    }
-    if (st == 0xFBu) { ext_run = 1; if (!cfg.no_start) want_cont = 1; return; }
-    if (st == 0xFCu) { ext_run = 0; ext_start = 0; if (!cfg.no_start) want_stop = 1; return; }
     if (kind < 0x80u || kind > 0xE0u || (cfg.midi_ch && (st & 15u) + 1u != cfg.midi_ch))
         return;
     if (kind == 0x90u && d2)
@@ -732,7 +740,71 @@ static void midi(uint32_t st, uint32_t d1, uint32_t d2)
         for (i = 0; i < NV; i++) voice_cut(&V[i]);
     }
 }
+
+/* the clock, Start, Continue, Stop: from midi() (untimed), or on the FM-1 straight from its MIDI task
+ * (cb_clock_fast: timed, `due` the frame on the host's count a step on this clock starts at) */
+static void clock_in(uint32_t st, uint32_t now, uint32_t due, uint32_t timed)
+{
+    if (st == 0xF8u) {
+        uint32_t miss = 0;                      /* now: ticks, 24 MHz, the byte's arrival */
+        ext_last_ms = H->ms();
+        /* a clock that never came (a byte lost on the way): this one is late by a whole clock or more on the
+         * clock's steady line (ext_v: where the last one was due, pulled a quarter of the way to each arrival,
+         * so one clock's jitter does not move it). Counted back in, so the steps stay where the master's are:
+         * left out, every lost clock would put the pattern a clock (1/24 beat) behind for good. Late by over
+         * 0.6 of a clock (a jittery clock is rarely that late) and under four: lost; any other: start the line
+         * again (a new tempo, the clock stopped for a while) */
+        if (ext_bpm10 && ext_v_ok && ext_n) {
+            uint32_t T = 600000000u / ext_bpm10;
+            int32_t d = (int32_t)(now - ext_v - T);
+            if (d > -(int32_t)T && d < 4 * (int32_t)T) {
+                if (d > (int32_t)(T * 3u / 5u)) miss = ((uint32_t)d + T * 2u / 5u) / T;
+                ext_v += (1u + miss) * T;
+                ext_v += (uint32_t)((int32_t)(now - ext_v) / 4);
+            } else
+                ext_v = now;
+        } else
+            ext_v = now;
+        ext_v_ok = 1;
+        cb_clk_filled += miss;
+        ext_mark += 1u + miss;
+        if (((ext_mark - 1u) % 12u) == 0) {     /* a pair's start (not one counted back in: its time is gone) */
+            ext_due_at = due; ext_timed = (uint8_t)timed;
+            __asm__ volatile("" ::: "memory");
+            ext_mark_at = ext_mark;
+        }
+        if (ext_start) { ext_start = 0; want_play = 1; }   /* FA, then this clock: the downbeat */
+        if (ext_n == 0) { ext_t24 = now; ext_n = 1; }
+        else if ((ext_n += 1u + miss) >= 25u) { /* 24 clocks or more (counting the lost ones): the tempo */
+            uint32_t c = ext_n - 1u, dt = now - ext_t24, den = dt / 10u + 1u;
+            uint32_t b = dt ? (60000000u * c + den / 2u) / den : 0;   /* bpm x 10 */
+            if (b >= 300u && b <= 3000u)
+                ext_bpm10 = ext_bpm10 ? (ext_bpm10 * 3u + b + 2u) / 4u : b;
+            ext_t24 = now;
+            ext_n = 1;
+        }
+        return;
+    }
+    if (st == 0xFAu) {                          /* with a clock running, start on its next tick; without, now */
+        ext_mark = ext_mark_at = 0;
+        ext_run = 1;
+        if (cfg.no_start) return;
+        if (ext_bpm10) ext_start = 1; else want_play = 1;
+        return;
+    }
+    if (st == 0xFBu) { ext_run = 1; if (!cfg.no_start) want_cont = 1; return; }
+    if (st == 0xFCu) { ext_run = 0; ext_start = 0; if (!cfg.no_start) want_stop = 1; return; }
+}
 #ifdef CB_MIDI_FAST
+/* the host's MIDI task (hb_module.h): the clock, Start, Continue, Stop of the source followed, the moment they
+ * arrive: `ticks` the arrival (TIMER4, 24 MHz), `due` the frame (cb_frame's count) a step on it starts at. 1: taken
+ * (the host does not hand it to midi() as well) */
+int cb_clock_fast(uint32_t st, uint32_t ticks, uint32_t due)
+{
+    if (st != 0xF8u && st != 0xFAu && st != 0xFBu && st != 0xFCu) return 0;
+    clock_in(st, ticks, due, 1);
+    return 1;
+}
 /* the host's MIDI task (hb_module.h): a note on, on our channel, played at frame `due` (cb_frame's count); 1:
  * taken, 0: the host hands it to midi() as usual. Reads sel, cfg and the pattern as the main loop leaves them */
 int cb_midi_fast(uint32_t st, uint32_t d1, uint32_t d2, uint32_t due)
@@ -930,6 +1002,9 @@ static void draw(uint32_t full)
         clk_sent++;
     }
     if (ext_bpm10 && now - ext_last_ms > 500u) { ext_bpm10 = 0; ext_n = 0; }
+
+    /* the MIDI settings: once FUNC is let go, and only while stopped (a flash write holds the MIDI input up) */
+    if (cfg_dirty && !func && !playing && !want_play) { cfg_dirty = 0; H->save(&cfg, sizeof cfg); }
 
     /* WRITE: only while stopped (a flash save stalls the sound ~100 ms) */
     if (save_req && !playing) {

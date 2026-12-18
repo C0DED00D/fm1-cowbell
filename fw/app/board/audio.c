@@ -7,9 +7,9 @@
 FM1_AUDIO_CODE int cowbell_block(int32_t *out);
 
 #define DMA_ALIGNED __attribute__((aligned(32)))
-static int32_t receive[2][FM1_BLOCK_WORDS] DMA_ALIGNED;
-static int32_t transmit[2][FM1_BLOCK_WORDS] DMA_ALIGNED;
-static int32_t rendered[FM1_BLOCK_WORDS] DMA_ALIGNED;
+static int32_t receive[2][FM1_DMA_WORDS] DMA_ALIGNED;
+static int32_t transmit[2][FM1_DMA_WORDS] DMA_ALIGNED;
+static int32_t rendered[FM1_DMA_WORDS] DMA_ALIGNED;
 static struct fm1_audio_stats statistics;
 static uint32_t block_ticks, previous_tick;
 static uint8_t initialized, previous_valid;
@@ -22,7 +22,7 @@ static inline __attribute__((always_inline)) uint32_t elapsed(uint32_t start, ui
 /* No libc calls in the DMA commit window, including during Flash writes. */
 static FM1_AUDIO_CODE void fm1_audio_copy(volatile int32_t *out, const int32_t *in)
 {
-    for (unsigned i = 0; i < FM1_BLOCK_WORDS; ++i) out[i] = in[i];
+    for (unsigned i = 0; i < FM1_DMA_WORDS; ++i) out[i] = in[i];
     __asm__ volatile("csync" ::: "memory");
 }
 FM1_AUDIO_CODE __attribute__((interrupt(""))) void fm1_audio_irq(void)
@@ -35,7 +35,7 @@ FM1_AUDIO_CODE __attribute__((interrupt(""))) void fm1_audio_irq(void)
     if (!rx || mute_depth) return;
     if (!previous_valid) { previous_tick = start; previous_valid = 1; return; }
     interval = elapsed(previous_tick, start);
-    if (interval < 80000U) { ++statistics.short_intervals; return; }
+    if (interval < 80000U * FM1_DMA_FRAMES / FM1_BLOCK_FRAMES) { ++statistics.short_intervals; return; }
     previous_tick = start;
     if (interval < block_ticks - (block_ticks >> 3)) { ++statistics.short_intervals; return; }
     if (interval > block_ticks + (block_ticks >> 3)) { ++statistics.overruns; return; }
@@ -68,7 +68,7 @@ void fm1_audio_suspend(void)
     uint32_t flags = fm1_device_irq_save();
     if (mute_depth++ == 0) {
         for (unsigned half = 0; half < 2; ++half)
-            for (unsigned i = 0; i < FM1_BLOCK_WORDS; ++i) transmit[half][i] = 0;
+            for (unsigned i = 0; i < FM1_DMA_WORDS; ++i) transmit[half][i] = 0;
         fm1_output_reset();
         fm1_device_fence();
     }
@@ -85,7 +85,7 @@ int fm1_audio_start(void)
     if (initialized) return 0;
     uint32_t clock = fm1_device_clock();
     if (!clock) return -1;
-    block_ticks = (uint32_t)((uint64_t)clock * FM1_BLOCK_FRAMES / FM1_AUDIO_HARDWARE_RATE);
+    block_ticks = (uint32_t)((uint64_t)clock * FM1_DMA_FRAMES / FM1_AUDIO_HARDWARE_RATE);
     if (!block_ticks) return -1;
     memset(receive, 0, sizeof receive);
     memset(transmit, 0, sizeof transmit);
@@ -101,7 +101,7 @@ int fm1_audio_start(void)
     FM1_AUDIO_CLOCK_SEL &= ~(15U << 8); /* 11.2896 MHz, 256 fs */
     FM1_ALNK_CON3 = 3U | (4U << 5);
     FM1_ALNK_CON0 = (1U << 8) | (1U << 7);
-    FM1_ALNK_LEN = FM1_BLOCK_WORDS;
+    FM1_ALNK_LEN = FM1_DMA_WORDS;
     FM1_ALNK_ADR0 = (uint32_t)(uintptr_t)receive;
     FM1_ALNK_ADR3 = (uint32_t)(uintptr_t)transmit;
     FM1_ALNK_CON1 = 1U | (1U << 2) | (1U << 3) | (1U << 12) | (1U << 14);

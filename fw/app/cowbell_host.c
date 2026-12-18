@@ -23,7 +23,7 @@
  *                       the MIDI jack, from USB, from Bluetooth, u32 the source followed (0, 1, 2; 255 none), u32
  *                       the last note on: source << 8 | status byte, u32 Bluetooth: features (1 audio, 2 MIDI) |
  *                       audio connected << 8 | BLE MIDI state << 16 (fm1.h's fm1_ble_state) | its role << 24,
- *                       u32 TIMER4 ticks an audio block (128 frames at 44,118 Hz), as measured (0: not yet)
+ *                       u32 TIMER4 ticks an audio block (FM1_DMA_FRAMES at 44,118 Hz), as measured (0: not yet)
  * each answered F0 7D 43 42 <0x40 | cmd> <status> <packed u32 ...> F7 (status 0: done) over USB / BLE. */
 #include <stdint.h>
 #include <string.h>
@@ -34,6 +34,7 @@
 #include "fm_patch.h"
 #include "hb_module.h"
 #include "clock_source.h"
+#include "fm1_audio.h"                          /* FM1_DMA_FRAMES: the audio interrupt's block */
 #include "cowbell/samples.h"
 typedef struct {                                /* fm1-dock's font format (tools/gen_font.py): proportional */
     uint8_t h, pad, first, last;
@@ -295,7 +296,8 @@ static uint32_t ev_ticks, in_midi;
  * here against the blocks, not assumed */
 #define T4_COUNT (*(volatile uint32_t *)0x10804U)
 volatile uint32_t cb_frame;                     /* hb_module.h: the frame the block being rendered starts at */
-static volatile uint32_t ab_n, ab_t;            /* the latest block: its number (cb_frame / 128) and start tick */
+static volatile uint32_t ab_n, ab_t;            /* the latest block: its number (cb_frame / FM1_DMA_FRAMES) and
+                                                 * start tick */
 static volatile uint32_t ab_tpb;                /* TIMER4 ticks a block, measured over 256 blocks; 0: not yet */
 static uint32_t ab_rn, ab_rt;                   /* the measure's start */
 static volatile uint32_t mn_fast;               /* MIDI notes that took this path */
@@ -308,19 +310,21 @@ static FM1_AUDIO_CODE void block_time(void)
     ab_t = t;
     __asm__ volatile("" ::: "memory");
     ab_n = n;
-    cb_frame = n * FM1_BLOCK_FRAMES;
+    cb_frame = n * FM1_DMA_FRAMES;
 }
 /* the frame a note arriving now starts at: as far into the next block as it came into this one, so every note
- * is one block (2.9 ms) late, the same for all. Without a measure, or with the audio stopped: the next block */
+ * is one block (64 frames: 1.45 ms) late, the same for all. Without a measure, or with the audio stopped: the
+ * next block */
 static uint32_t note_due(void)
 {
     uint32_t n, t, tpb = ab_tpb, e;
     do { n = ab_n; t = ab_t; __asm__ volatile("" ::: "memory"); } while (n != ab_n);
     e = T4_COUNT - t;
-    if (!tpb || e >= tpb + (tpb >> 3)) return (n + 1u) * FM1_BLOCK_FRAMES;
+    if (!tpb || e >= tpb + (tpb >> 3)) return (n + 1u) * FM1_DMA_FRAMES;
     if (e >= tpb) e = tpb - 1u;
-    return (n + 1u) * FM1_BLOCK_FRAMES + (uint32_t)((uint64_t)e * FM1_BLOCK_FRAMES / tpb);
+    return (n + 1u) * FM1_DMA_FRAMES + (uint32_t)((uint64_t)e * FM1_DMA_FRAMES / tpb);
 }
+
 static uint32_t h_ms(void) { return fm1_millis(); }
 static uint32_t h_ticks(void) { return in_midi ? ev_ticks : fm1_device_ticks(); }   /* a MIDI byte's arrival */
 static void h_log(const char *s) { (void)s; }
@@ -373,14 +377,19 @@ void fm1_app_midi_received(unsigned source, const uint8_t *m, size_t n)
         last_note = source << 8 | m[0];
         if (state == 2u && cb_midi_fast(m[0], m[1], m[2], note_due())) { mn_fast++; return; }
     }
-    if (!m || !n || n > 3u || !clock_accept(&clk_src, source, m[0], fm1_millis()) || w - mq_r >= MQ) return;
-    mq[w % MQ].t = fm1_millis() * 24000u;       /* 24 MHz by the system's ms: not from the raw timer, whose rate
-                                                 * under this SDK is not measured (CLOCK tells it) */
+    if (!m || !n || n > 3u || !clock_accept(&clk_src, source, m[0], fm1_millis())) return;
+    /* the clock, Start, Continue, Stop of the source followed: into the sequencer now, with the frame a step on
+     * this clock starts at (one block after it came, as a note's), not after the control loop's wait */
+    if (state == 2u && n == 1u && cb_clock_fast(m[0], T4_COUNT, note_due())) return;
+    if (w - mq_r >= MQ) return;
+    mq[w % MQ].t = T4_COUNT;                    /* TIMER4: 24 MHz (the CLOCK report's audio block confirms it); the
+                                                 * system's ms would put each clock up to 1 ms out */
     for (i = 0; i < 3u; i++) mq[w % MQ].m[i] = i < n ? m[i] : 0;
     mq[w % MQ].n = (uint8_t)n;
     __asm__ volatile("" ::: "memory");
     mq_w = w + 1u;
-    fm1_control_request();                      /* the control task now, not at its next turn */
+    /* no fm1_control_request(): the control task takes these at its own turn, as the stock firmware's do (V05
+     * woke it for every message: a load stock never has) */
 }
 
 /* SysEx (the upload): routing task -> control task, whole frames */
@@ -618,17 +627,17 @@ void groove_screen_control(void)
 #endif
 }
 
-/* the audio interrupt (board/audio.c): one 128-frame block, signed Q23 */
-static int32_t blk[FM1_BLOCK_WORDS];
+/* the audio interrupt (board/audio.c): one FM1_DMA_FRAMES block, signed Q23 */
+static int32_t blk[FM1_DMA_WORDS];
 FM1_AUDIO_CODE int cowbell_block(int32_t *out)
 {
     uint32_t i;
     cb_dbg[3]++;
     block_time();
-    for (i = 0; i < FM1_BLOCK_WORDS; i++) { blk[i] = 0; __asm__ volatile("" ::: "memory"); }
+    for (i = 0; i < FM1_DMA_WORDS; i++) { blk[i] = 0; __asm__ volatile("" ::: "memory"); }
     if (state == 2u && cb_bank_n)
-        hb_module.render(blk, FM1_BLOCK_FRAMES);
-    for (i = 0; i < FM1_BLOCK_WORDS; i++) out[i] = blk[i] * 256;   /* Q15 -> Q23 */
+        hb_module.render(blk, FM1_DMA_FRAMES);
+    for (i = 0; i < FM1_DMA_WORDS; i++) out[i] = blk[i] * 256;   /* Q15 -> Q23 */
     return 0;
 }
 

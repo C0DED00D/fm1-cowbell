@@ -114,7 +114,7 @@ def clock_report(link, secs=10.0):
         print(f"  Bluetooth: {'on' if b[7] & 3 else 'off'}; MIDI {states[st] if st < len(states) else st}; "
               f"audio {'connected' if b[7] >> 8 & 255 else 'not connected'}")
     if len(b) > 8:
-        print(f"  audio block: {b[8]} timer ticks = {b[8] * 44118 / 128 / 1e6:.3f} MHz timer"
+        print(f"  audio block: {b[8]} timer ticks = {b[8] * 44118 / 64 / 1e6:.3f} MHz timer"
               if b[8] else "  audio block: not measured yet (no sound running): MIDI notes are not timed")
 
 

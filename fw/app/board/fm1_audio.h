@@ -4,9 +4,14 @@
 #include "fm1.h"
 #include "fm1_device.h"
 
-/* WL82 ALNK0: 24-bit stereo, two DMA halves, 128 frames per interrupt.
+/* WL82 ALNK0: 24-bit stereo, two DMA halves, FM1_DMA_FRAMES frames per interrupt.
  * PC0 MCLK, PC2 LRCLK, PC1 SCLK, PC3 clock/RX, PC6 DAC.
- * RX supplies the interrupt clock; FM1 has no connected analogue input. */
+ * RX supplies the interrupt clock; FM1 has no connected analogue input.
+ * COWBELL: 64 frames, half the SDK's block (FM1_BLOCK_FRAMES, 128), for half the latency: a block waits to be
+ * played one block, and a MIDI note is placed one block late (cowbell_host.c). USB and Bluetooth audio still
+ * go by 128-frame blocks, every second interrupt (audio_output.c). */
+#define FM1_DMA_FRAMES 64U
+#define FM1_DMA_WORDS  (FM1_DMA_FRAMES * FM1_CHANNELS)
 #define FM1_ALNK_CON0 (*(volatile uint16_t *)0x12e00U)
 #define FM1_ALNK_CON1 (*(volatile uint16_t *)0x12e04U)
 #define FM1_ALNK_CON2 (*(volatile uint8_t  *)0x12e08U)

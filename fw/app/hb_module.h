@@ -26,6 +26,7 @@ void cb_bluetooth(unsigned on);
 #define CB_MIDI_FAST 1
 extern volatile uint32_t cb_frame;
 int cb_midi_fast(uint32_t st, uint32_t d1, uint32_t d2, uint32_t due);
+int cb_clock_fast(uint32_t st, uint32_t ticks, uint32_t due);   /* F8 / FA / FB / FC, at arrival; 1: taken */
 #include <stdint.h>
 
 #define HB_ABI 2u                               /* 2: flags, midi(), blit(), text_w(), key events */

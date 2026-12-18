@@ -107,7 +107,12 @@ volca's motion sequence: no jumps when a pattern or memory changes.
   turn comes late by a varying amount (the screen's drawing): the host's MIDI task hands them to `cb_midi_fast()`
   with the frame they start at, as far into the next audio block as they came into this one. TIMER4 (24 MHz,
   read from its register) times the arrival and the blocks, its rate measured over 256 blocks. Every note is
-  one block (2.9 ms) late, the same for all, to the 16-frame chunk. Without a measure yet, at the next block.
+  one block late, the same for all, to the 16-frame chunk. Without a measure yet, at the next block. The FM-1
+  firmware's audio interrupt runs on 64-frame blocks (1.45 ms; the SDK's are 128), so that is 1.45 ms, and
+  the host no longer wakes the control task for each MIDI byte (the stock firmware never does).
+- **Clock in, in the FM-1 firmware:** the sequencer takes the followed source's clock, Start, Continue and Stop
+  in the MIDI task as they arrive (`cb_clock_fast()`), each timed as a note is; a clock lost on the way in (a
+  gap of two clocks or more) is counted back in, so a lost byte does not leave the pattern a clock behind.
 - **Clock in on the DIN jack** (fm1-dock only; the FM-1 firmware takes it): the host throws realtime bytes away there (dock.c:1100). Letting them through is
   a one-line change in fm1-dock; that needs a pull request to fm1-dock or our own fork of the host.
 
